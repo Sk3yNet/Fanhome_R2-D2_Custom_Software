@@ -28,7 +28,8 @@ import java.util.zip.ZipFile;
  * "Hey R2-D2" wakes it up; for 15 s after that, each command phrase runs its action,
  * and each command keeps it listening for another 15 s. With Home Assistant's voice pipeline (Assist)
  * connected, what follows "hey R2-D2" goes there instead, or all audio does if Home Assistant spots the
- * wake word itself.
+ * wake word itself. If Home Assistant fails such a request before answering it, replayLocal() runs the
+ * request's audio through the on-robot commands instead, and R2 keeps listening for a command for 15 s.
  *
  * The same microphone audio also goes to an Ear (sound reactions: claps and loud noises), which can keep
  * the microphone open while voice commands are off, or when the speech model can't load.
@@ -102,6 +103,11 @@ final class Voice {
     private volatile String problem = "starting";
     private volatile long awakeUntil;
     private volatile Stream stream;
+    // What went to the stream since the last wake word (at most 16 s), for replayLocal().
+    private final short[] request = new short[RATE * 16];
+    private int requestLen;
+    private volatile long replayAt;
+    private static final long REPLAY_WITHIN_MS = 5_000;
     private volatile Ear ear;
     private volatile boolean commands;  // the recognizer is ready
 
@@ -135,6 +141,14 @@ final class Voice {
 
     void setEnabled(boolean on) {
         enabled = on;
+    }
+
+    /**
+     * Home Assistant failed the request it took after "hey R2-D2": spot the on-robot commands in what was said,
+     * then keep listening for one. Runs on the listening thread at its next read.
+     */
+    void replayLocal() {
+        replayAt = System.currentTimeMillis();
     }
 
     boolean awake() {
@@ -237,6 +251,9 @@ final class Voice {
                     Stream st = stream;
                     if (st != null && st.wantsAudio()) {
                         st.audio(buf, n);
+                        int keep = Math.min(n, request.length - requestLen);
+                        if (keep > 0) System.arraycopy(buf, 0, request, requestLen, keep);
+                        requestLen += Math.max(keep, 0);
                         streamed = true;
                         continue;
                     }
@@ -244,6 +261,11 @@ final class Voice {
                         streamed = false;
                         PocketSphinxJNI.Decoder_endUtt(decoder, null);
                         PocketSphinxJNI.Decoder_startUtt(decoder, null);
+                    }
+                    if (replayAt != 0) {
+                        boolean fresh = System.currentTimeMillis() - replayAt < REPLAY_WITHIN_MS;
+                        replayAt = 0;
+                        if (fresh) replay(decoder);
                     }
                     if (reload) { // new place phrases, or careful mode: swap the keyword list between utterances
                         reload = false;
@@ -258,7 +280,7 @@ final class Voice {
                         // Start a fresh utterance so the same words don't trigger again.
                         PocketSphinxJNI.Decoder_endUtt(decoder, null);
                         PocketSphinxJNI.Decoder_startUtt(decoder, null);
-                        onHeard(heard.trim().toLowerCase(Locale.US));
+                        onHeard(heard.trim().toLowerCase(Locale.US), false);
                     }
                     if (awakeUntil != 0 && System.currentTimeMillis() > awakeUntil) sleepVoice();
                 }
@@ -273,6 +295,33 @@ final class Voice {
         }
     }
 
+    /** The local fallback: the request Home Assistant failed goes through the keyword spotter, as if awake. */
+    private void replay(long decoder) {
+        int len = requestLen;
+        requestLen = 0;
+        Log.i(TAG, "Home Assistant failed the request, trying the on-robot commands on " + (len * 1000L / RATE) + " ms of it");
+        boolean was = awake();
+        awakeUntil = System.currentTimeMillis() + AWAKE_MS; // and listen for a command, as after a local "hey R2-D2"
+        if (!was) host.onVoiceAwake(true);
+        PocketSphinxJNI.Decoder_endUtt(decoder, null);
+        PocketSphinxJNI.Decoder_startUtt(decoder, null);
+        int step = RATE * 4 / 10;
+        short[] chunk = new short[step];
+        for (int off = 0; off < len; off += step) {
+            int n = Math.min(step, len - off);
+            System.arraycopy(request, off, chunk, 0, n);
+            PocketSphinxJNI.Decoder_processRaw(decoder, null, chunk, n, false, false);
+            String heard = hypothesis(decoder);
+            if (heard != null) {
+                PocketSphinxJNI.Decoder_endUtt(decoder, null);
+                PocketSphinxJNI.Decoder_startUtt(decoder, null);
+                onHeard(heard.trim().toLowerCase(Locale.US), true);
+            }
+        }
+        PocketSphinxJNI.Decoder_endUtt(decoder, null);
+        PocketSphinxJNI.Decoder_startUtt(decoder, null);
+    }
+
     private static String hypothesis(long decoder) {
         long hyp = PocketSphinxJNI.Decoder_hyp(decoder, null);
         if (hyp == 0) return null;
@@ -284,7 +333,8 @@ final class Voice {
         }
     }
 
-    private void onHeard(String text) {
+    /** replayed: from a request Home Assistant failed (a wake phrase in it doesn't go back to Home Assistant). */
+    private void onHeard(String text, boolean replayed) {
         String action = null, best = "";
         for (Map.Entry<String, String> e : actions.entrySet()) { // the longest phrase wins ("go to the living room")
             if (text.startsWith(e.getKey()) && e.getKey().length() > best.length()) {
@@ -295,9 +345,11 @@ final class Voice {
         Log.i(TAG, "heard \"" + text + "\" -> " + action);
         if (action == null) return;
         if (WAKE.equals(action)) {
+            if (replayed) return; // already awake for the fallback
             Stream st = stream;
             if (st != null && st.takeWake()) { // Home Assistant answers this one
                 if (awakeUntil != 0) sleepVoice();
+                requestLen = 0;
                 return;
             }
             boolean was = awake();
