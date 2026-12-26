@@ -108,9 +108,10 @@ final class CameraStream {
             @Override
             public void run() {
                 if (camera != null) return;
+                Camera c = null;
                 try {
                     if (Camera.getNumberOfCameras() == 0) throw new Exception("no camera found");
-                    Camera c = Camera.open(0);
+                    c = Camera.open(0);
                     Camera.Parameters p = c.getParameters();
                     Camera.Size best = pickSize(p.getSupportedPreviewSizes());
                     if (best != null) p.setPreviewSize(best.width, best.height);
@@ -139,6 +140,16 @@ final class CameraStream {
                 } catch (Exception e) {
                     problem = "unavailable (" + e.getMessage() + ")";
                     Log.w(TAG, "camera open failed", e);
+                    // Let go of a half set-up camera, or it stays locked and every later open fails.
+                    if (c != null) {
+                        try {
+                            c.setPreviewCallbackWithBuffer(null);
+                            c.release();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (texture != null) texture.release();
+                    texture = null;
                 }
             }
         });

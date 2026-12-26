@@ -26,102 +26,188 @@ final class StreamRelay {
     private static final int RING = 4 << 20;   // the newest 4 MB (about 100 s of MP3), for readers a little behind
     private static final long LIVE_LENGTH = 2_000_000_000L; // stand-in length for a live stream (about 14 h of MP3)
 
-    private volatile String upstream;
-    private volatile int generation;
-    private Upstream current; // guarded by this
+    private String upstream;   // guarded by this
+    private int generation;    // guarded by this
+    private Upstream current;  // guarded by this; connects on the player's first request
 
-    /** Serves this stream from now on (replacing any earlier one); returns the address for the player. */
+    /**
+     * Serves this stream from now on (replacing any earlier one); returns the address for the player.
+     * The same stream set again (Play after Stop) is served from what was kept, if its start is still
+     * there: a Music Assistant stream address only works once.
+     */
     synchronized String relay(String url) {
+        if (url.equals(upstream) && current != null && current.replayable()) return address();
         upstream = url;
         if (current != null) current.close();
         current = null;
-        return "http://127.0.0.1:" + PORT + "/stream/" + (++generation);
+        generation++;
+        return address();
+    }
+
+    /** Playback stopped: lets go of the source, unless it can still be played again from its start. */
+    synchronized void stop() {
+        if (current != null && !current.replayable()) {
+            current.close();
+            current = null;
+        }
+    }
+
+    private String address() {
+        return "http://127.0.0.1:" + PORT + "/stream/" + generation;
     }
 
     /**
      * One connection to the stream's source, shared by the player's requests. The player probes the stream
      * and then opens it again, but a Music Assistant stream address only works once, so the start of the
-     * stream is kept and a new request is served from it before reading on.
+     * stream is kept and a new request is served from it before reading on. One reader at a time reads
+     * from the network (the fill lock); the others are served from what is kept meanwhile.
      */
     private static final class Upstream {
-        final HttpURLConnection conn;
-        final InputStream in;
-        final String type;
-        final long length;
-        final byte[] kept = new byte[HEAD];     // the stream's first bytes, for the player's probes
-        int keptLen;
-        final byte[] ring = new byte[RING];     // the most recent bytes, so two readers a little apart both work
-        long readTotal;       // bytes read from the source so far
-        boolean ended;
+        final String url;
+        private final Object fill = new Object(); // held while connecting or reading from the source
+        private volatile HttpURLConnection conn;
+        private InputStream in;                    // guarded by fill
+        private final byte[] chunk = new byte[16384]; // guarded by fill
+        volatile String type = "audio/mpeg";
+        volatile long length = -1;
+        // guarded by this:
+        private final byte[] kept = new byte[HEAD]; // the stream's first bytes, for the player's probes
+        private int keptLen;
+        private final byte[] ring = new byte[RING]; // the most recent bytes, so two readers a little apart both work
+        private long readTotal;                     // bytes read from the source so far
+        private boolean opened, closed, failed, ended;
+        private String openError;
 
-        Upstream(String url) throws Exception {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(10_000);
-            conn.setReadTimeout(30_000);
-            int code = conn.getResponseCode();
-            if (code != 200) {
-                conn.disconnect();
-                throw new Exception("stream answered " + code);
+        Upstream(String url) {
+            this.url = url;
+        }
+
+        /** Connects, once (the first request does it); throws if the source can't be reached. */
+        void open() throws Exception {
+            if (isOpen()) return; // checked first: another reader may be waiting on the source with the fill lock
+            synchronized (fill) {
+                if (isOpen()) return;
+                String err = null;
+                try {
+                    HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                    conn = c;
+                    c.setConnectTimeout(10_000);
+                    c.setReadTimeout(30_000);
+                    int code = c.getResponseCode();
+                    if (code != 200) {
+                        err = "stream answered " + code;
+                    } else {
+                        in = c.getInputStream();
+                        if (c.getContentType() != null) type = c.getContentType();
+                        length = c.getContentLength();
+                    }
+                } catch (Exception e) {
+                    err = "stream unreachable: " + e.getMessage();
+                }
+                boolean wasClosed;
+                synchronized (this) {
+                    opened = true;
+                    openError = err;
+                    if (err != null) failed = ended = true;
+                    wasClosed = closed;
+                }
+                if (err != null || wasClosed) {
+                    close();
+                    throw new Exception(err != null ? err : "stream replaced");
+                }
             }
-            in = conn.getInputStream();
-            type = conn.getContentType() == null ? "audio/mpeg" : conn.getContentType();
-            length = conn.getContentLength();
+        }
+
+        /** Whether the source is connected; throws if connecting failed or the stream was replaced. */
+        private synchronized boolean isOpen() throws Exception {
+            if (closed) throw new Exception("stream replaced");
+            if (openError != null) throw new Exception(openError);
+            return opened;
+        }
+
+        /** Whether a new reader can still be served from byte 0 (nothing between the kept start and the ring is lost). */
+        synchronized boolean replayable() {
+            return !failed && !closed && readTotal - keptLen <= RING;
+        }
+
+        /**
+         * Waits until the byte at pos can be served, reading on from the source if pos is the next byte or a
+         * little ahead (a short seek). False if it never can be: the stream is over, pos is too far ahead, or
+         * it is no longer kept.
+         */
+        boolean ready(long pos) {
+            while (true) {
+                long seen;
+                synchronized (this) {
+                    if (pos < keptLen) return true;
+                    if (pos < readTotal) return readTotal - pos <= RING;
+                    if (ended || pos - readTotal > RING) return false;
+                    seen = readTotal;
+                }
+                fillOnce(seen);
+            }
         }
 
         /** Copies bytes from position pos into buf; returns how many, or -1 at the end (or if pos was dropped). */
-        synchronized int read(long pos, byte[] buf) throws Exception {
-            if (pos < keptLen) {
-                int n = (int) Math.min(buf.length, keptLen - pos);
-                System.arraycopy(kept, (int) pos, buf, 0, n);
-                return n;
-            }
-            if (pos < readTotal) {                       // behind the newest data: serve it from the ring
-                if (readTotal - pos > RING) return -1;   // too far behind, no longer kept
+        int read(long pos, byte[] buf) {
+            if (!ready(pos)) return -1;
+            synchronized (this) {
+                if (pos < keptLen) {
+                    int n = (int) Math.min(buf.length, keptLen - pos);
+                    System.arraycopy(kept, (int) pos, buf, 0, n);
+                    return n;
+                }
+                if (pos >= readTotal || readTotal - pos > RING) return -1; // overtaken by another reader meanwhile
                 int n = (int) Math.min(buf.length, readTotal - pos);
                 int at = (int) (pos % RING), first = Math.min(n, RING - at);
                 System.arraycopy(ring, at, buf, 0, first);
                 if (n > first) System.arraycopy(ring, 0, buf, first, n - first);
                 return n;
             }
-            if (pos > readTotal || ended) return -1;     // asked for data that hasn't arrived, or the stream is over
-            int n;
-            try {
-                n = in.read(buf);
-            } catch (Exception e) {
-                ended = true;
-                Log.w(TAG, "source failed after " + readTotal + " bytes: " + e);
-                return -1;
-            }
-            if (n <= 0) {
-                ended = true;
-                Log.i(TAG, "source ended after " + readTotal + " bytes");
-                return -1;
-            }
-            if (keptLen < HEAD) {
-                int k = Math.min(n, HEAD - keptLen);
-                System.arraycopy(buf, 0, kept, keptLen, k);
-                keptLen += k;
-            }
-            int at = (int) (readTotal % RING), first = Math.min(n, RING - at);
-            System.arraycopy(buf, 0, ring, at, first);
-            if (n > first) System.arraycopy(buf, first, ring, 0, n - first);
-            readTotal += n;
-            return n;
         }
 
-        /** True if the stream is over and nothing at pos can be served. */
-        synchronized boolean isOver(long pos) {
-            return ended && pos >= readTotal && pos >= keptLen;
+        /** Reads the next piece from the source, unless another reader already did since readTotal was seen. */
+        private void fillOnce(long seen) {
+            synchronized (fill) {
+                synchronized (this) {
+                    if (ended || readTotal != seen) return;
+                }
+                int n;
+                try {
+                    n = in.read(chunk); // the slow part: no lock on the kept data, so other readers carry on
+                } catch (Exception e) {
+                    synchronized (this) {
+                        if (!closed) Log.w(TAG, "source failed after " + readTotal + " bytes: " + e);
+                        failed = ended = true;
+                    }
+                    return;
+                }
+                synchronized (this) {
+                    if (n <= 0) {
+                        ended = true;
+                        Log.i(TAG, "source ended after " + readTotal + " bytes");
+                        return;
+                    }
+                    if (keptLen < HEAD) {
+                        int k = Math.min(n, HEAD - keptLen);
+                        System.arraycopy(chunk, 0, kept, keptLen, k);
+                        keptLen += k;
+                    }
+                    int at = (int) (readTotal % RING), first = Math.min(n, RING - at);
+                    System.arraycopy(chunk, 0, ring, at, first);
+                    if (n > first) System.arraycopy(chunk, first, ring, 0, n - first);
+                    readTotal += n;
+                }
+            }
         }
 
         void close() {
-            conn.disconnect();
+            synchronized (this) {
+                closed = ended = true;
+            }
+            HttpURLConnection c = conn;
+            if (c != null) c.disconnect(); // also ends a read in progress
         }
-    }
-
-    private synchronized Upstream source(String url) throws Exception {
-        if (current == null) current = new Upstream(url);
-        return current;
     }
 
     void start() {
@@ -167,22 +253,29 @@ final class StreamRelay {
             long[] range = {-1};
             String path = requestPath(s.getInputStream(), range);
             OutputStream out = s.getOutputStream();
-            String url = upstream;
-            if (url == null || !path.equals("/stream/" + generation)) {
+            Upstream src = null;
+            synchronized (this) {
+                // Checked and picked together, so a request for an old stream never sets up the new one.
+                if (upstream != null && path.equals("/stream/" + generation)) {
+                    if (current == null) current = new Upstream(upstream);
+                    src = current;
+                }
+            }
+            if (src == null) {
                 out.write("HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".getBytes(UTF8));
                 return;
             }
-            Upstream src;
             try {
-                src = source(url);
+                src.open(); // the network part, outside the relay's lock
             } catch (Exception e) {
                 Log.w(TAG, String.valueOf(e.getMessage()));
                 out.write("HTTP/1.0 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".getBytes(UTF8));
                 return;
             }
             long pos = Math.max(0, range[0]);
-            if (src.isOver(pos)) {
-                // Nothing more will come: say so, or the player asks again and again.
+            if (!src.ready(pos)) {
+                // The stream is over, or that byte is too far ahead or gone: say so, or the player asks again and again.
+                Log.i(TAG, "can't serve from byte " + pos);
                 out.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(UTF8));
                 return;
             }

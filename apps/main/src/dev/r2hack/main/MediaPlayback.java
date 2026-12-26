@@ -190,6 +190,7 @@ final class MediaPlayback {
         player = null;
         prepared = false;
         playWhenReady = false;
+        relay.stop(); // let go of the source, unless Play can still start it over from what was kept
     }
 
     private void changed() {
