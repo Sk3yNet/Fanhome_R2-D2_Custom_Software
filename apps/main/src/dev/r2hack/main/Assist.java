@@ -41,6 +41,12 @@ import org.json.JSONObject;
  *    own wake word (openWakeWord) starts each request.
  * If Home Assistant isn't connected, the on-robot voice commands work as before.
  *
+ * Local fallback (ROBOT_WAKE): if Home Assistant has gone quiet (no pings for 10 s), "hey R2-D2" stays on the
+ * robot. If a request fails before anything answered it (a pipeline error other than text to speech, no
+ * transcript 8 s after the request ended, or Home Assistant disconnecting mid-request), the host is told
+ * (onAssistFallback) so the request's audio can go through the on-robot commands instead. A request that
+ * already got a reply never falls back, so an action Home Assistant ran doesn't run twice.
+ *
  * Replies can also come back as droid beeps instead of the pipeline's voice ("beeps-on"): Home Assistant
  * sends the reply's text (synthesize) before its audio, so R2 beeps something that fits the text, shows the
  * text as a subtitle (web page, /status, Home Assistant), and drops the spoken audio. Only answers to a
@@ -70,6 +76,9 @@ final class Assist implements Voice.Stream {
 
         /** R2 answered (text is what the pipeline said); beeps=true if he beeped it instead of speaking. */
         void onAssistReply(String text, boolean beeps);
+
+        /** A robot-wake request failed before anything answered it: try it with the on-robot commands. */
+        void onAssistFallback(String why);
     }
 
     /** Plays droid beeps in place of a spoken reply. */
@@ -106,6 +115,8 @@ final class Assist implements Voice.Stream {
     private static final long MAX_THINKING_MS = 15_000;  // no reply audio after this: lights back to idle
     private static final long REPLY_GAP_MS = 10_000;     // reply audio stopped arriving
     private static final long RERUN_AFTER_ERROR_MS = 5_000;
+    private static final long NO_TRANSCRIPT_MS = 8_000;   // robot wake: this long after the request, no transcript: fall back
+    static final long HA_SILENT_MS = 10_000;              // Home Assistant pings every ~2 s; quieter than this: it's gone
     private static final int MAX_HEADER = 64 * 1024, MAX_DATA = 1024 * 1024, MAX_PAYLOAD = 4 * 1024 * 1024;
     private static final Object END = new Object();
 
@@ -140,6 +151,12 @@ final class Assist implements Voice.Stream {
     private volatile Conn speakingTo;
     private volatile long rerunAt;
     private volatile String lastHeard = "", lastReply = "", lastError = "";
+    // The current robot-wake request, until it is answered, fails or times out (for the local fallback).
+    private volatile boolean requestOpen, requestTranscribed;
+    private volatile long requestEndedAt;
+    private volatile int fallbacks;
+    private volatile String lastFallback = "";
+    private volatile long silentMs = HA_SILENT_MS;
     private ServerSocket server;
     private Object nsdListener;
 
@@ -222,7 +239,29 @@ final class Assist implements Voice.Stream {
         String[] names = {"idle", "listening", "thinking", "speaking"};
         return s + "connected to " + a.peer + ", " + names[state]
                 + (lastHeard.isEmpty() ? "" : ", last heard \"" + lastHeard + "\"")
-                + (lastError.isEmpty() ? "" : ", last error: " + lastError);
+                + (lastError.isEmpty() ? "" : ", last error: " + lastError)
+                + (fallbacks == 0 ? "" : ", used the on-robot commands " + fallbacks + "x (last: " + lastFallback + ")");
+    }
+
+    /** Tests: how long Home Assistant may stay silent before R2 treats it as gone. */
+    void setSilentMs(long ms) {
+        silentMs = ms;
+    }
+
+    /** True if this connection has been pinging but has gone quiet: Home Assistant (or the network) is gone. */
+    private boolean silent(Conn c) {
+        return c.pinged && System.currentTimeMillis() - c.lastEvent > silentMs;
+    }
+
+    /** The current request failed before anything answered it: hand it to the on-robot commands. */
+    private void fallBack(String why) {
+        if (!requestOpen) return;
+        requestOpen = false;
+        fallbacks++;
+        lastFallback = why;
+        Log.i(TAG, "falling back to the on-robot commands: " + why);
+        host.onAssistFallback(why);
+        host.onAssistStatus();
     }
 
     int mode() {
@@ -241,6 +280,7 @@ final class Assist implements Voice.Stream {
     void stop() {
         abortReply();
         Conn a = active;
+        requestOpen = false; // stopped on purpose: nothing to fall back to
         if (streaming && mode == ROBOT_WAKE && a != null) endStream(a);
         setState(IDLE);
     }
@@ -251,7 +291,15 @@ final class Assist implements Voice.Stream {
     public boolean takeWake() {
         Conn a = active;
         if (mode != ROBOT_WAKE || a == null || speaking) return false;
+        if (silent(a)) { // a dead connection the socket hasn't noticed yet: keep this one on the robot
+            Log.i(TAG, "Home Assistant is silent, using the on-robot commands");
+            a.close();
+            return false;
+        }
         lastHeard = "";
+        requestOpen = true;
+        requestTranscribed = false;
+        requestEndedAt = 0;
         try {
             a.send("detection", new JSONObject().put("name", WAKE_NAME).put("timestamp", 0), null);
             a.send("run-pipeline", new JSONObject().put("start_stage", "asr").put("end_stage", "tts")
@@ -320,6 +368,7 @@ final class Assist implements Voice.Stream {
     private void endStream(Conn a) {
         if (!streaming || mode != ROBOT_WAKE) return;
         streaming = false;
+        requestEndedAt = System.currentTimeMillis();
         try {
             a.send("audio-stop", new JSONObject().put("timestamp", streamTimestamp), null);
         } catch (Exception e) {
@@ -369,6 +418,7 @@ final class Assist implements Voice.Stream {
                 if (isActive) {
                     lastHeard = clip(data.optString("text"));
                     Log.i(TAG, "heard \"" + lastHeard + "\"");
+                    requestTranscribed = true;
                     endStream(c);
                     setState(THINKING);
                 }
@@ -377,6 +427,7 @@ final class Assist implements Voice.Stream {
                 if (isActive) {
                     String text = subtitle(data.optString("text"));
                     lastReply = clip(text);
+                    requestOpen = false; // answered: no fallback from here on
                     if (text.isEmpty()) break;
                     // Only an answer to a request (we have its transcript) becomes beeps, not an announcement.
                     boolean beeps = beepReplies && state == THINKING;
@@ -386,6 +437,7 @@ final class Assist implements Voice.Stream {
                 break;
             case "audio-start":
                 if (isActive) {
+                    requestOpen = false;
                     if (beeping && speakingTo == c) lastReplyAudio = System.currentTimeMillis(); // dropped
                     else startReply(c, data);
                 }
@@ -402,10 +454,14 @@ final class Assist implements Voice.Stream {
             case "error":
                 if (isActive) {
                     lastError = clip(data.optString("text"));
-                    Log.w(TAG, "pipeline error: " + lastError + " (" + data.optString("code") + ")");
+                    String code = data.optString("code");
+                    Log.w(TAG, "pipeline error: " + lastError + " (" + code + ")");
                     endStream(c);
                     setState(IDLE);
                     host.onAssistError(lastError);
+                    // Text to speech failing means the intent already ran: don't run it again here.
+                    if (code.startsWith("tts")) requestOpen = false;
+                    else fallBack("Home Assistant error: " + (code.isEmpty() ? lastError : code));
                     if (mode == HA_WAKE) {
                         streaming = false;
                         rerunAt = System.currentTimeMillis() + RERUN_AFTER_ERROR_MS;
@@ -433,6 +489,10 @@ final class Assist implements Voice.Stream {
         if (active != c) return;
         active = null;
         streaming = false;
+        if (requestOpen) {
+            host.onAssistError("Home Assistant disconnected");
+            fallBack("Home Assistant disconnected");
+        }
         if (speakingTo == c) abortReply();
         setState(IDLE);
         Log.i(TAG, "Home Assistant paused or disconnected (" + c.peer + ")");
@@ -574,7 +634,20 @@ final class Assist implements Voice.Stream {
                 endStream(a);
                 if (state == LISTENING) setState(THINKING);
             }
-            if (state == THINKING && now - stateSince > MAX_THINKING_MS) setState(IDLE);
+            if (requestOpen && !streaming && !requestTranscribed && requestEndedAt != 0
+                    && now - requestEndedAt > NO_TRANSCRIPT_MS) {
+                host.onAssistError("Home Assistant didn't answer");
+                setState(IDLE);
+                fallBack("no transcript from Home Assistant");
+            }
+            if (state == THINKING && now - stateSince > MAX_THINKING_MS) {
+                requestOpen = false; // it understood the request; whatever happened next, don't run it twice
+                setState(IDLE);
+            }
+            if (a != null && silent(a) && !speaking) {
+                Log.i(TAG, "Home Assistant went silent, closing its connection");
+                a.close();
+            }
             if (state == LISTENING && !streaming && mode == ROBOT_WAKE && now - stateSince > MAX_REQUEST_MS + 1000) {
                 setState(IDLE);
             }
@@ -759,6 +832,8 @@ final class Assist implements Voice.Stream {
         final String peer;
         private final OutputStream out;
         private volatile boolean closed;
+        volatile boolean pinged;        // Home Assistant pings this connection (then silence means it's gone)
+        volatile long lastEvent = System.currentTimeMillis();
 
         Conn(Socket s) throws IOException {
             socket = s;
@@ -803,6 +878,8 @@ final class Assist implements Voice.Stream {
                         }
                     }
                     byte[] payload = pl > 0 ? readExactly(in, pl) : null;
+                    lastEvent = System.currentTimeMillis();
+                    if ("ping".equals(h.optString("type"))) pinged = true;
                     onEvent(this, h.getString("type"), data, payload);
                 }
             } catch (Exception e) {

@@ -28,6 +28,25 @@ The back light shows what's happening: slow green/yellow while listening, fast g
 Assistant thinks, and both on while R2 speaks. If the pipeline fails (nothing understood, or the AI is
 unreachable), R2 makes his "didn't understand" sound.
 
+## When Home Assistant can't answer (local fallback)
+*Built, not yet tested on the robot.* In `robot` mode the on-robot commands are the fallback, so "hey R2-D2, stop"
+or "hey R2-D2, dance" still works when Home Assistant or its pipeline is down:
+
+- **Home Assistant gone:** Home Assistant pings R2 every couple of seconds. After 10 s without a ping (Home
+  Assistant restarting, Wi-Fi trouble), R2 drops the connection and "hey R2-D2" goes back to the on-robot
+  commands until Home Assistant reconnects by itself.
+- **A request that fails before it's answered:** a pipeline error (speech to text or the AI unreachable, the
+  intent failing), no transcript 8 s after you stopped talking, or Home Assistant disconnecting mid-request. R2
+  makes his "didn't understand" sound, runs what you said through the on-robot commands (he keeps the last
+  16 s of the request for this), and then listens for an on-robot command for 15 s, as after a local "hey R2-D2".
+- **Never twice:** once Home Assistant has started answering, or if only its text to speech failed, the request
+  doesn't fall back, because Home Assistant may already have run the action.
+
+The on-robot commands are R2's short offline phrase list ("Voice commands" in the roadmap: dance, turn
+left, stop, Princess Leia...), so free questions still need Home Assistant. Noisy room / TV mode rules still apply
+to the fallback: a drive command has to be said twice. `tools\r2.ps1 status` shows under `assist` how often R2
+used the on-robot commands and why (`used the on-robot commands 2x (last: no transcript from Home Assistant)`).
+
 ## Setting it up
 1. Install the new R2 Main and R2 Agent, then switch the satellite on:
    `tools\r2.ps1 assist robot`

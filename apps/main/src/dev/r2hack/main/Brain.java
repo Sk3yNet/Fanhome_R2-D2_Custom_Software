@@ -2129,6 +2129,12 @@ final class Brain implements PhoneLink.Host, Voice.Host, FaceTracker.Host, Assis
         sounds.play(S_HUH, true);
     }
 
+    /** Home Assistant failed a "hey R2-D2" request before answering: the on-robot commands get it instead. */
+    @Override
+    public void onAssistFallback(String why) {
+        voice.replayLocal();
+    }
+
     @Override
     public boolean playingSound() {
         return sounds.isPlaying();
