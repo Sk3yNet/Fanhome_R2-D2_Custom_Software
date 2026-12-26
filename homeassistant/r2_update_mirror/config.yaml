@@ -6,7 +6,6 @@ url: https://github.com/Sk3yNet/Fanhome_R2-D2_Custom_Software/blob/main/docs/upd
 arch:
   - aarch64
   - amd64
-  - armv7
 init: false
 startup: application
 boot: auto
