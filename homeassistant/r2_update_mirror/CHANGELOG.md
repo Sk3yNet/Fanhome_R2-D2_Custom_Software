@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.1
+
+- R2 being switched off no longer turns on the **Problems** sensor. It is a note instead; **Reachable** still
+  shows whether he is on. Problems does turn on if R2 is on but his agent doesn't answer.
+- Daily settings backups wait until R2 is on instead of failing every 5 minutes.
+- Removed the `armv7` architecture, which Home Assistant no longer supports.
+
 ## 1.2.0
 
 - A **Voice** section on the sidebar page for R2's side of the Home Assistant voice satellite: the satellite

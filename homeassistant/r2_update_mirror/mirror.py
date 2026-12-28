@@ -39,7 +39,7 @@ import zipfile
 import hass
 import r2robot
 
-ADDON_VERSION = '1.2.0'
+ADDON_VERSION = '1.2.1'
 DEFAULT_REPO = 'Sk3yNet/Fanhome_R2-D2_Custom_Software'
 ASSETS = ('R2Main.apk', 'R2Agent.apk')
 MAX_APK = 64 * 1024 * 1024  # the agent's limit too
@@ -545,7 +545,7 @@ class App:
             time.sleep(300)
             n += 1
             self.refresh_robot(check=(n % 12 == 0))  # health every 5 minutes, R2's update check hourly
-            if self.opts['backup_settings']:
+            if self.opts['backup_settings'] and self.health.get('reachable'):  # nothing to read while R2 is off
                 newest = self.backups()[:1]
                 age = time.time() - os.path.getmtime(os.path.join(self.backup_dir, newest[0])) if newest else 1e9
                 if age > 23.5 * 3600:
@@ -687,7 +687,7 @@ def status_page(app, host, can_act):
                  'R2\'s health here and to install updates from Home Assistant.</p>')
     else:
         rows = [('Address', e(app.opts['robot'])),
-                ('Reachable', 'yes' if h.get('reachable') else '<span class="bad">no</span>' if h else 'checking...'),
+                ('Reachable', 'yes' if h.get('reachable') else 'no' if h else 'checking...'),
                 ('R2 Main', e(h.get('main_installed') or '-')), ('Agent', e(h.get('agent_installed') or h.get('agent') or '-')),
                 ('adb over Wi-Fi port', '-' if h.get('adb_port_open') is None else
                  ('<span class="bad">open</span>' if h['adb_port_open'] else 'closed')),

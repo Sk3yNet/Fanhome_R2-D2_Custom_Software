@@ -85,15 +85,16 @@ add-on), these appear in Home Assistant, on R2's device if R2 Main's MQTT link i
 | --- | --- |
 | **Software** (update) | R2 Main's installed version and the newest one R2 can install. It shows under **Settings → Updates** with an **Install** button. Installing reboots R2 if the agent is updated; a notification says how it went. |
 | **Check for updates** (button) | checks GitHub and R2 now |
-| **Reachable** (connectivity) | R2's API answers |
+| **Reachable** (connectivity) | R2 is on and his API answers |
 | **adb over Wi-Fi open** (problem) | something answers on R2's adb port 5555, which is an unauthenticated root shell |
 | **Problems** (problem) | on when any problem below is found; the list is in its attributes |
 
-The health check, every 5 minutes, reports as problems: R2 not answering, the token refused, the adb port
+The health check, every 5 minutes, reports as problems: R2 on but his agent not answering, the token refused, the adb port
 open while R2 says adb is off (or adb set to always on), R2 Main not running, safe mode, and the agent being
 passive. The adb check connects to port 5555 itself instead of trusting R2's own report.
+R2 being switched off is normal and is not a problem: **Reachable** goes off and **Problems** stays off.
 
-Settings backups (`backup_settings`, off by default): once a day the add-on saves R2's routines, taught rooms
+Settings backups (`backup_settings`, off by default): once a day, when R2 is on, the add-on saves R2's routines, taught rooms
 and watch-with-me cue files, the things the token can read back and write again, and keeps the last
 `backup_keep` days. They live in the add-on's folder, so Home Assistant's own backups include them. The page
 lists them with a **Restore** button that writes them back to R2 (ones with the same name are replaced).

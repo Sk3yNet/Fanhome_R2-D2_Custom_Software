@@ -257,8 +257,17 @@ class RobotAndHaTest(unittest.TestCase):
         h = self.robot(token='wrong').health()
         self.assertFalse(h['token_ok'])
         self.assertIn('refused robot_token', h['problems'][0])
-        h = r2robot.Robot('127.0.0.1', TOKEN, port=1).health()
+
+    def test_switched_off_is_not_a_problem(self):
+        h = r2robot.Robot('127.0.0.1', TOKEN, port=1, adb_port=1).health()
+        self.assertIs(h['reachable'], False)
+        self.assertIs(h['adb_port_open'], False)  # clears the adb sensor if it was on before
+        self.assertEqual(h['problems'], [])
+        self.assertTrue(any('R2 is off' in n for n in h['notes']))
+        # Something on him answers, so he is on and the agent is the trouble.
+        h = r2robot.Robot('127.0.0.1', TOKEN, port=1, adb_port=self.adb.getsockname()[1]).health()
         self.assertFalse(h['reachable'])
+        self.assertIn("agent doesn't answer", h['problems'][0])
 
     def test_update_state_and_install_from_the_page(self):
         a = self.app()

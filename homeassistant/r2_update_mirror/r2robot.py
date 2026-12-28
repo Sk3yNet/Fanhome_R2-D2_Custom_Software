@@ -104,7 +104,15 @@ class Robot:
             self.call('GET', '/ping', timeout=5)
             h['reachable'] = True
         except RobotError as e:
-            h['problems'].append(str(e))
+            # Off is R2's normal state, so silence is only a note. It is a problem if something on him answers.
+            h['adb_port_open'] = self.port_open(self.adb_port)
+            if e.code is not None:
+                h['problems'].append("R2 is on, but his agent answers with an error (%s)." % e)
+            elif h['adb_port_open']:
+                h['problems'].append("R2 is on (adb over Wi-Fi answers on port %d), but his agent doesn't answer."
+                                     % self.adb_port)
+            else:
+                h['notes'].append('R2 is off, or not on the network.')
             return h
         h['adb_port_open'] = self.port_open(self.adb_port)
         if not self.token:
